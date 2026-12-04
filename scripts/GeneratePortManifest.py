@@ -49,16 +49,18 @@ import sys
 
 
 def build_addr_map(node, out):
-    """Recursively index every dict with an 'addr' key by that address."""
-    if isinstance(node, dict):
-        addr = node.get("addr")
-        if addr is not None and addr not in out:
-            out[addr] = node
-        for v in node.values():
-            build_addr_map(v, out)
-    elif isinstance(node, list):
-        for v in node:
-            build_addr_map(v, out)
+    """Index every dict with an 'addr' key by that address, the first one found in a depth-first
+    walk. The walk keeps its own stack: a large design's tree is deeper than Python's recursion limit."""
+    stack = [node]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            addr = node.get("addr")
+            if addr is not None and addr not in out:
+                out[addr] = node
+            stack.extend(reversed(list(node.values())))
+        elif isinstance(node, list):
+            stack.extend(reversed(node))
 
 
 def resolve_width_depth(dtypep, addr_map):
