@@ -282,10 +282,19 @@ uint64_t VerilatorSST@VERILOG_DEVICE@::getCurrentTick(){
   return ContextP->time();
 }
 
+// Frees a VPI handle when it goes out of scope. Verilator allocates a new handle on every
+// vpi_handle_by_name, and a port is read or written every cycle: a handle left unfreed grows the
+// simulation's memory by a few hundred bytes per access, tens of gigabytes over a long run.
+struct VpiHandleFree {
+  vpiHandle h;
+  ~VpiHandleFree(){ if(h) vpi_free_object(h); }
+};
+
 std::vector<uint8_t> VerilatorSST@VERILOG_DEVICE@::readPortVPI(std::string PortName){
   Verilated::threadContextp(ContextP); // VPI looks scopes up in the thread's current context
   vpiHandle vh1 = vpi_handle_by_name((PLI_BYTE8 *)PortName.data(), NULL);
   assert(vh1 && "vpi should return a handle (port not found)");
+  VpiHandleFree vh1Free{vh1};
 
   auto vpiTypeVal = vpi_get(vpiType, vh1);
   auto vpiSizeVal = vpi_get(vpiSize, vh1);
@@ -368,6 +377,7 @@ void VerilatorSST@VERILOG_DEVICE@::writePortVPI(std::string PortName,
   Verilated::threadContextp(ContextP);
   vpiHandle vh1 = vpi_handle_by_name(PortName.data(), NULL);
   assert(vh1 && "vpi should return a handle (port not found)");
+  VpiHandleFree vh1Free{vh1};
 
   auto vpiTypeVal = vpi_get(vpiType, vh1);
   auto vpiSizeVal = vpi_get(vpiSize, vh1);
