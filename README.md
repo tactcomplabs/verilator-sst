@@ -65,18 +65,32 @@ This generates a Links and a Direct subcomponent for each example Verilog design
 Configure with `ENABLE_CUSTOM_MODULE` and describe your design:
 
 ```bash
-cmake -DENABLE_CUSTOM_MODULE=ON \
-      -DVERILOG_SOURCE_DIR=/path/to/rtl \
-      -DVERILOG_TOP=MyTop \
-      -DVERILOG_TOP_SOURCES=MyTop.sv \
-      -DVERILOG_DEVICE=MyDevice \
-      -DCLOCK_PORT_NAME=clk \
-      ../
-make
-make install
+-DDISABLE_TESTING                        # Disables testing (enabled by default)
+-DENABLE_INOUT_HANDLING=ON               # Allows designs with inout ports (requires Verilator 5.026 or greater)
+-DENABLE_CUSTOM_MODULE=ON                # Required to build an external module with CLI model arguments
+-DVERILATOR_INCLUDE=<verilator include path>  # Set automatically if not assigned
+-DENABLE_NVDLA_TEST=ON                   # Adds the NVDLA nv_small test (off by default; see below)
+-DNVDLA_HW_GIT_REF=<commit>              # nvdla/hw commit used by the NVDLA test (pinned by default)
 ```
 
-Add `-DENABLE_LINK_HANDLING=OFF` for a Direct model instead of a Links model. A single configure generates one of the two; to get both flavors of one design, call `generate_verilator_component` (in `verilator-sst-element/CMakeLists.txt`) once per interface from your own CMake. Add `-DDISABLE_TESTING=ON` to skip the bundled tests and examples.
+### NVDLA Test
+
+`-DENABLE_NVDLA_TEST=ON` adds a test based on the [NVDLA](https://github.com/nvdla/hw) `nv_small` design.
+At configure time, `test/nvdla/fetch_nvdla.sh` does the following:
+
+- clones `nvdla/hw` at `NVDLA_HW_GIT_REF` into `<build>/nvdla-hw`
+- generates the `nv_small` RTL
+- writes a Verilator file list for it
+
+The test wraps `NV_nvdla` in `test/nvdla/NVDLA.sv`. The wrapper has a single clock and reset, exposes only the CSB register interface and the interrupt, and ties the AXI memory interface idle.
+The test resets the design, reads the GLB hardware version register, and writes and reads back the GLB interrupt mask register.
+
+Requirements: `git`, `curl`, `perl`, `java`, `cpp`/`gcc`/`g++` and `python3` in `PATH`.
+The RTL generation needs the perl module `XML::Simple`. If it is not installed, the script bootstraps pinned, pure-perl copies of it from CPAN into `<build>/nvdla-hw/perl5`.
+Verilating NVDLA takes several minutes per interface.
+Set `VERILATORSST_BUILD_JOBS` to limit the number of parallel compile jobs; the default is all cores.
+
+### Model Arguments
 
 The result is an SST element library named after `VERILOG_DEVICE`:
 
