@@ -1,0 +1,200 @@
+#!/bin/bash
+#
+# Copyright (C) 2017-2026 Tactical Computing Laboratories, LLC
+# All Rights Reserved
+# contact@tactcomplabs.com
+# See LICENSE in the top level directory for licensing details
+#
+# fetch_nvdla.sh
+#
+# Fetches the NVDLA hardware repository (https://github.com/nvdla/hw),
+# generates the nv_small Verilog RTL and writes a Verilator file list
+# (verilator_sst_nv_small.f) usable by generate_verilator_component.
+#
+# Usage: fetch_nvdla.sh <dest_dir> <git_ref>
+#
+# Notes:
+#  - Upstream's tools/bin/tmake requires the non-core perl modules YAML and
+#    Capture::Tiny only to parse tools/etc/build.config and capture make
+#    output. This script avoids that dependency by running the per-sandbox
+#    'make PROJECT=nv_small' steps directly, in the dependency order given
+#    by build.config for the 'vmod' target at the pinned ref.
+#  - spec/manual requires XML::Simple. If it is not installed, pinned,
+#    pure-perl copies of XML::Simple and its SAX backend are bootstrapped
+#    from CPAN into <dest_dir>/perl5 (no root access required).
+#  - Generation is skipped if the generated top level already exists.
+#
+
+set -e
+set -o pipefail
+
+if [[ $# -ne 2 ]]; then
+  echo "Usage: $0 <dest_dir> <git_ref>" >&2
+  exit 1
+fi
+
+DEST=$1
+REF=$2
+PROJECT=nv_small
+REPO=https://github.com/nvdla/hw
+OUTDIR="$DEST/outdir/$PROJECT"
+TOPV="$OUTDIR/vmod/nvdla/top/NV_nvdla.v"
+FLIST="$DEST/verilator_sst_$PROJECT.f"
+LOGDIR="$DEST/verilator-sst-logs"
+PERLLIB="$DEST/perl5"
+
+# Sandboxes required by the 'vmod' tmake target, in dependency order
+SANDBOXES=(
+  spec/defs
+  spec/manual
+  spec/odif
+  vmod/vlibs
+  vmod/include
+  vmod/rams/model
+  vmod/rams/synth
+  vmod/rams/fpga/small_rams
+  vmod/nvdla/car
+  vmod/nvdla/cbuf
+  vmod/nvdla/apb2csb
+  vmod/nvdla/bdma
+  vmod/nvdla/cacc
+  vmod/nvdla/cdma
+  vmod/nvdla/cdp
+  vmod/nvdla/cmac
+  vmod/nvdla/csb_master
+  vmod/nvdla/csc
+  vmod/nvdla/glb
+  vmod/nvdla/nocif
+  vmod/nvdla/pdp
+  vmod/nvdla/cfgrom
+  vmod/nvdla/retiming
+  vmod/nvdla/rubik
+  vmod/nvdla/sdp
+  vmod/nvdla/top
+)
+
+# Pure-perl CPAN distributions providing XML::Simple (path, sha256)
+CPAN_BASE=https://cpan.metacpan.org/authors/id
+CPAN_DISTS=(
+  "G/GR/GRANTM/XML-Simple-2.25.tar.gz 531fddaebea2416743eb5c4fdfab028f502123d9a220405a4100e68fc480dbf8"
+  "G/GR/GRANTM/XML-SAX-1.02.tar.gz 4506c387043aa6a77b455f00f57409f3720aa7e553495ab2535263b4ed1ea12a"
+  "G/GR/GRANTM/XML-SAX-Base-1.09.tar.gz 66cb355ba4ef47c10ca738bd35999723644386ac853abbeb5132841f5e8a2ad0"
+  "P/PE/PERIGRIN/XML-NamespaceSupport-1.12.tar.gz 47e995859f8dd0413aa3f22d350c4a62da652e854267aa0586ae544ae2bae5ef"
+)
+
+die() {
+  echo "[NVDLA] ERROR: $*" >&2
+  exit 1
+}
+
+# -----------------------------------------------------------------
+# Tool checks
+# -----------------------------------------------------------------
+for tool in git make cpp gcc g++ perl java python3 curl tar sha256sum; do
+  command -v "$tool" > /dev/null 2>&1 || die "required tool '$tool' not found in PATH"
+done
+
+# -----------------------------------------------------------------
+# Clone the repository at the pinned ref
+# -----------------------------------------------------------------
+if [[ ! -d "$DEST/.git" ]]; then
+  echo "[NVDLA] Cloning $REPO into $DEST"
+  git clone --quiet --branch $PROJECT "$REPO" "$DEST"
+fi
+CUR=$(git -C "$DEST" rev-parse HEAD)
+if [[ "$CUR" != "$REF"* ]]; then
+  echo "[NVDLA] Checking out $REF"
+  git -C "$DEST" fetch --quiet origin
+  git -C "$DEST" checkout --quiet "$REF"
+  # a different ref invalidates any previously generated RTL
+  rm -rf "$DEST/outdir" "$FLIST"
+fi
+
+# -----------------------------------------------------------------
+# Generate the RTL
+# -----------------------------------------------------------------
+if [[ -f "$TOPV" ]]; then
+  echo "[NVDLA] Generated RTL found at $OUTDIR; skipping generation"
+else
+  # bootstrap XML::Simple if it is unavailable
+  if ! perl -MXML::Simple -e1 > /dev/null 2>&1; then
+    if ! PERL5LIB="$PERLLIB" perl -MXML::Simple -e1 > /dev/null 2>&1; then
+      echo "[NVDLA] Bootstrapping pure-perl XML::Simple into $PERLLIB"
+      TMP=$(mktemp -d)
+      trap 'rm -rf "$TMP"' EXIT
+      mkdir -p "$PERLLIB"
+      for entry in "${CPAN_DISTS[@]}"; do
+        read -r path sum <<< "$entry"
+        tarball="$TMP/$(basename "$path")"
+        curl -sSfL -o "$tarball" "$CPAN_BASE/$path" || die "failed to download $path"
+        echo "$sum  $tarball" | sha256sum -c --quiet - || die "checksum mismatch for $path"
+        tar -xzf "$tarball" -C "$TMP"
+        dist=$(basename "$path" .tar.gz)
+        cp -r "$TMP/$dist/lib/." "$PERLLIB/"
+      done
+      printf '[XML::SAX::PurePerl]\nhttp://xml.org/sax/features/namespaces = 1\n\n' \
+        > "$PERLLIB/XML/SAX/ParserDetails.ini"
+    fi
+    export PERL5LIB="$PERLLIB${PERL5LIB:+:$PERL5LIB}"
+  fi
+
+  # tree.make is normally created interactively by the top-level Makefile
+  cat > "$DEST/tree.make" << EOF
+## Generated by verilator-sst fetch_nvdla.sh
+PROJECTS := $PROJECT
+USE_DESIGNWARE := 0
+DESIGNWARE_DIR := /nonexistent
+CPP := $(command -v cpp)
+GCC := $(command -v gcc)
+CXX := $(command -v g++)
+PERL := $(command -v perl)
+JAVA := $(command -v java)
+SYSTEMC := /nonexistent
+PYTHON := $(command -v python3)
+VERDI_HOME := /nonexistent
+NOVAS_HOME := /nonexistent
+VCS_HOME := /nonexistent
+CLANG := $(command -v clang || echo clang)
+VERILATOR := $(command -v verilator || echo verilator)
+EOF
+
+  mkdir -p "$LOGDIR"
+  JOBS=${VERILATORSST_BUILD_JOBS:-$(nproc)}
+  for sb in "${SANDBOXES[@]}"; do
+    log="$LOGDIR/$(echo "$sb" | tr / _).log"
+    echo "[NVDLA] Generating $sb"
+    if ! (cd "$DEST/$sb" && make -j"$JOBS" PROJECT=$PROJECT > "$log" 2>&1); then
+      tail -n 30 "$log" >&2
+      die "generation failed in $sb; see $log"
+    fi
+  done
+  [[ -f "$TOPV" ]] || die "generation finished but $TOPV is missing"
+fi
+
+# -----------------------------------------------------------------
+# Write the Verilator file list
+# -----------------------------------------------------------------
+# Start from upstream's verilator_nv_small.f: make paths absolute and drop
+# the top module selection (the verilator-sst wrapper NVDLA is the top;
+# NV_nvdla is found via the -y search path)
+ABS=$(cd "$DEST" && pwd)
+UPSTREAM_F="$DEST/verif/verilator/verilator_$PROJECT.f"
+[[ -f "$UPSTREAM_F" ]] || die "missing $UPSTREAM_F"
+{
+  echo "// Generated by verilator-sst fetch_nvdla.sh from $UPSTREAM_F"
+  sed -e "s#\.\./\.\./outdir#$ABS/outdir#g" \
+      -e '/^--top-module/d' \
+      -e '/NV_nvdla\.v[[:space:]]*$/d' \
+      "$UPSTREAM_F"
+  echo "-y $ABS/outdir/$PROJECT/vmod/nvdla/top"
+  # upstream's explicit -v list of RAM models is incomplete at the pinned
+  # ref (e.g. RAMDP_8X66_GL_M1_E2), so also search the model directory
+  echo "-y $ABS/outdir/$PROJECT/vmod/rams/model"
+  # Verilator 5 requires an explicit choice for the RAM models' #delays;
+  # upstream targeted Verilator 4, which ignored them
+  echo "--no-timing"
+} > "$FLIST"
+
+echo "[NVDLA] Wrote $FLIST"
+
+# EOF
