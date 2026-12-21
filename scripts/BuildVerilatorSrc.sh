@@ -21,6 +21,7 @@ fi
 
 verilator --cc --vpi --public-flat-rw $OPTIONS -CFLAGS "-fPIC -std=c++17" --Mdir $BUILDDIR -y $SOURCEDIR --prefix VTop --top-module $TOP $SRC
 cd $BUILDDIR
-make -f VTop.mk
+# VERILATORSST_BUILD_JOBS limits the parallel model build (default: all cores)
+make -j${VERILATORSST_BUILD_JOBS:-$(nproc)} -f VTop.mk
 
 # EOF

@@ -24,9 +24,20 @@ SCRATCH_SIZE = 512 * 1024
 UART_ADDR_WIDTH = 2
 UART_DATA_WIDTH = 2
 UART_BAUD_PERIOD = 4 # Should be one more than the verilog param 
-# NOTE: Because the verilog seems to have a spare cycle; also if 
-# baud period is lower than 4, may have to give special care to 
+# NOTE: Because the verilog seems to have a spare cycle; also if
+# baud period is lower than 4, may have to give special care to
 # the start bit interactions
+
+# NVDLA (nv_small) CSB smoke test parameters
+NVDLA_RESET_ASSERT = 16          # cycle rstn is driven low (it starts high)
+NVDLA_RESET_RELEASE = 48         # cycle rstn is driven high again
+NVDLA_CSB_START = 64             # first cycle a CSB request is issued
+NVDLA_CSB_RD_LAT = 18            # cycles from read request to nvdla2csb_valid (calibrated)
+NVDLA_CSB_GAP = 16               # cycles between successive CSB requests
+NVDLA_GLB_HW_VERSION = 0x0400    # GLB S_NVDLA_HW_VERSION (byte 0x1000 >> 2)
+NVDLA_GLB_INTR_MASK = 0x0401     # GLB S_INTR_MASK (byte 0x1004 >> 2)
+NVDLA_HW_VERSION_VAL = 0x00303031
+NVDLA_INTR_MASK_PATTERNS = [0x002A0015, 0x0015002A]  # writable bits [21:16],[5:0]
 
 class OpAction(Enum):
     Write = "write"
@@ -477,6 +488,83 @@ class Test:
 
           
 
+    def buildNvdlaTest(self, numCycles):
+        # CSB register smoke test for NVDLA nv_small (test/nvdla/NVDLA.sv):
+        # reset the design, read the GLB hardware version, then write and
+        # read back the GLB interrupt mask register.
+        # Each CSB request is a one cycle valid pulse; non-posted reads return
+        # nvdla2csb_valid/nvdla2csb_data NVDLA_CSB_RD_LAT cycles later.
+        checks = {}   # cycle -> [(port, expected)]
+        drives = {}   # cycle -> [(port, value)]
+        respCycles = set()
+
+        def check(cycle, port, val):
+            checks.setdefault(cycle, []).append((port, val))
+
+        def drive(cycle, port, val):
+            drives.setdefault(cycle, []).append((port, val))
+
+        def csbRequest(cycle, addr, write, wdat):
+            check(cycle, "csb2nvdla_ready", 1)
+            drive(cycle, "csb2nvdla_valid", 1)
+            drive(cycle, "csb2nvdla_addr", addr)
+            drive(cycle, "csb2nvdla_wdat", wdat)
+            drive(cycle, "csb2nvdla_write", write)
+            drive(cycle, "csb2nvdla_nposted", 0)
+            drive(cycle + 1, "csb2nvdla_valid", 0)
+
+        def csbRead(cycle, addr, expected):
+            csbRequest(cycle, addr, 0, 0)
+            resp = cycle + NVDLA_CSB_RD_LAT
+            respCycles.add(resp)
+            check(resp, "nvdla2csb_valid", 1)
+            check(resp, "nvdla2csb_data", expected)
+
+        def csbWrite(cycle, addr, data):
+            csbRequest(cycle, addr, 1, data)
+
+        # initial input values and reset
+        # NOTE: rstn must start high and then be asserted. NVDLA uses async
+        # resets on gated clocks; with randomized initial state (randReset)
+        # a reset that is low from time zero produces no negedge, so some
+        # flops are never reset and a spurious CSB response appears after
+        # reset release. Upstream's verif/verilator/nvdla.cpp does the same.
+        for port in ["csb2nvdla_valid", "csb2nvdla_addr", "csb2nvdla_wdat",
+                     "csb2nvdla_write", "csb2nvdla_nposted"]:
+            drive(0, port, 0)
+        drive(0, "rstn", 1)
+        drive(NVDLA_RESET_ASSERT, "rstn", 0)
+        drive(NVDLA_RESET_RELEASE, "rstn", 1)
+
+        # CSB transaction schedule
+        cycle = NVDLA_CSB_START
+        csbRead(cycle, NVDLA_GLB_HW_VERSION, NVDLA_HW_VERSION_VAL)
+        cycle += NVDLA_CSB_GAP
+        csbRead(cycle, NVDLA_GLB_INTR_MASK, 0)
+        for pattern in NVDLA_INTR_MASK_PATTERNS:
+            cycle += NVDLA_CSB_GAP
+            csbWrite(cycle, NVDLA_GLB_INTR_MASK, pattern)
+            cycle += NVDLA_CSB_GAP
+            csbRead(cycle, NVDLA_GLB_INTR_MASK, pattern)
+        if (cycle + NVDLA_CSB_GAP > numCycles):
+            raise Exception(f"NVDLA test needs at least {cycle + NVDLA_CSB_GAP} cycles")
+
+        # after reset: no read responses outside the expected cycles, no
+        # write completions (all writes are posted) and no interrupts
+        for i in range(NVDLA_RESET_RELEASE + 1, numCycles):
+            if i not in respCycles:
+                check(i, "nvdla2csb_valid", 0)
+            check(i, "nvdla2csb_wr_complete", 0)
+            check(i, "dla_intr", 0)
+
+        for i in range(numCycles):
+            self.addTestOp("clk", OpAction.Write, 1, i)
+            for (port, val) in checks.get(i, []):
+                self.addTestOp(port, OpAction.Read, val, i)
+            for (port, val) in drives.get(i, []):
+                self.addTestOp(port, OpAction.Write, val, i)
+            self.addTestOp("clk", OpAction.Write, 0, i)
+
     def getTest(self):
         return(self.TestOps)
 
@@ -515,6 +603,9 @@ def run_direct(subName, verbosity, verbosityMask, vpi, testFile, numCycles):
     elif ( subName == "PicoRV" ):
         testScheme.buildPicoTest(numCycles)
         print("Basic test for PicoRV:")
+    elif ( subName == "NVDLA" ):
+        testScheme.buildNvdlaTest(numCycles)
+        print("Basic test for NVDLA:")
 
     print(testScheme)
     top = sst.Component("top0", "verilatortestdirect.VerilatorTestDirect")
@@ -634,6 +725,22 @@ def run_links(subName, verbosity, verbosityMask, vpi, testFile, numCycles):
         testScheme.buildPicoTest(numCycles)
         print(ports.getPortMap())
         print("Basic test for PicoRV:")
+    elif ( subName == "NVDLA" ):
+        ports.addPort("clk",                   1, WRITE_PORT)
+        ports.addPort("rstn",                  1, WRITE_PORT)
+        ports.addPort("csb2nvdla_valid",       1, WRITE_PORT)
+        ports.addPort("csb2nvdla_addr",        2, WRITE_PORT)
+        ports.addPort("csb2nvdla_wdat",        4, WRITE_PORT)
+        ports.addPort("csb2nvdla_write",       1, WRITE_PORT)
+        ports.addPort("csb2nvdla_nposted",     1, WRITE_PORT)
+        ports.addPort("csb2nvdla_ready",       1, READ_PORT)
+        ports.addPort("nvdla2csb_valid",       1, READ_PORT)
+        ports.addPort("nvdla2csb_data",        4, READ_PORT)
+        ports.addPort("nvdla2csb_wr_complete", 1, READ_PORT)
+        ports.addPort("dla_intr",              1, READ_PORT)
+        testScheme.buildNvdlaTest(numCycles)
+        print(ports.getPortMap())
+        print("Basic test for NVDLA:")
     print(testScheme)
 
     tester = sst.Component("vtestLink0", "verilatortestlink.VerilatorTestLink")
@@ -677,7 +784,7 @@ def run_links(subName, verbosity, verbosityMask, vpi, testFile, numCycles):
 
 def main():
 
-    examples = ["Counter", "Accum", "Accum1D", "UART", "Scratchpad", "Pin", "PicoRV"]
+    examples = ["Counter", "Accum", "Accum1D", "UART", "Scratchpad", "Pin", "PicoRV", "NVDLA"]
     parser = argparse.ArgumentParser(description="Sample script to run verilator SST examples")
     parser.add_argument("-m", "--model", choices=examples, default="Accum", help=("Select model from examples: "+str(examples)))
     parser.add_argument("-i", "--interface", choices=["links", "direct"], default="links", help="Select the direct testing method or the SST::Link method")

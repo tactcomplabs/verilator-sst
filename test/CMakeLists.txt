@@ -155,6 +155,48 @@ generate_verilator_component(
 )
 
 # ---------------------------------------------------------------------- #
+# NVDLA (nv_small) from https://github.com/nvdla/hw
+# - Opt-in: fetches the upstream repository and generates its RTL at
+#   configure time, then verilates the full design (slow)
+# - The RTL is cloned into the build tree, never the source tree
+# ---------------------------------------------------------------------- #
+option(ENABLE_NVDLA_TEST "Fetch, generate and test the NVDLA nv_small design" OFF)
+set(NVDLA_HW_GIT_REF "771f20cc9e69759d7277978eb41e8d47f1547374" CACHE STRING
+    "nvdla/hw commit (nv_small branch) used by the NVDLA test")
+
+if( ENABLE_NVDLA_TEST )
+  set(NVDLA_HW_DIR "${CMAKE_BINARY_DIR}/nvdla-hw")
+  message(STATUS "[NVDLA] Fetching and generating nvdla/hw@${NVDLA_HW_GIT_REF} in ${NVDLA_HW_DIR}")
+  execute_process(COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/nvdla/fetch_nvdla.sh
+                    ${NVDLA_HW_DIR} ${NVDLA_HW_GIT_REF}
+                  RESULT_VARIABLE NVDLA_FETCH_FAIL)
+  if(NVDLA_FETCH_FAIL)
+    message(FATAL_ERROR "[NVDLA] fetch_nvdla.sh failed; see the messages above")
+  endif()
+  set(NVDLA_VERILATOR_OPTIONS "-f ${NVDLA_HW_DIR}/verilator_sst_nv_small.f --output-split 20000")
+
+  generate_verilator_component(
+    "NVDLA"
+    "${CMAKE_CURRENT_SOURCE_DIR}/nvdla/NVDLA.sv"
+    "${CMAKE_CURRENT_SOURCE_DIR}/nvdla"
+    "${NVDLA_VERILATOR_OPTIONS}"
+    "NVDLA"
+    "Links"
+    "clk"
+  )
+
+  generate_verilator_component(
+    "NVDLA"
+    "${CMAKE_CURRENT_SOURCE_DIR}/nvdla/NVDLA.sv"
+    "${CMAKE_CURRENT_SOURCE_DIR}/nvdla"
+    "${NVDLA_VERILATOR_OPTIONS}"
+    "NVDLA"
+    "Direct"
+    "clk"
+  )
+endif()
+
+# ---------------------------------------------------------------------- #
 # Add the subdirectory containing the standalone elements used to test
 # the generated ones
 # ---------------------------------------------------------------------- #
@@ -195,4 +237,7 @@ if(ENABLE_INOUT_HANDLING)
 add_verilatorsst_test(Pin 50)
 endif()
 add_verilatorsst_test(PicoRV 200)
+if(ENABLE_NVDLA_TEST)
+add_verilatorsst_test(NVDLA 200)
+endif()
 # EOF
